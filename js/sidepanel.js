@@ -67,26 +67,97 @@ function buildFileName(csvMeta) {
   return `${stem}.xls`;
 }
 
+function normalizeEbirdText(text) {
+  return String(text ?? "")
+    .trim()
+    .replace(/[\u00a0\u202f]/g, " ")
+    .replace(/\s+/g, " ");
+}
+
+function parseChecklistDate(dateStr) {
+  const s = normalizeEbirdText(dateStr);
+  const m = s.match(/^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日$/);
+  if (!m) return null;
+  return {
+    y: m[1],
+    mo: String(m[2]).padStart(2, "0"),
+    d: String(m[3]).padStart(2, "0")
+  };
+}
+
+function parseChecklistStartTime(timeStr) {
+  const s = normalizeEbirdText(timeStr).replace(/：/g, ":");
+  if (!s) return null;
+
+  let h;
+  let mi;
+  let isPM = false;
+  let is12Hour = false;
+
+  let m = s.match(/^(\d{1,2}):(\d{2})\s*([AP]\.?M\.?)$/i);
+  if (m) {
+    h = parseInt(m[1], 10);
+    mi = m[2];
+    isPM = m[3].replace(/\./g, "").toUpperCase() === "PM";
+    is12Hour = true;
+  } else {
+    m = s.match(/^(上午|下午)\s*(\d{1,2}):(\d{2})$/);
+    if (m) {
+      h = parseInt(m[2], 10);
+      mi = m[3];
+      isPM = m[1] === "下午";
+      is12Hour = true;
+    } else {
+      m = s.match(/^(\d{1,2}):(\d{2})$/);
+      if (m) {
+        h = parseInt(m[1], 10);
+        mi = m[2];
+      }
+    }
+  }
+
+  if (h == null) return null;
+  if (is12Hour) {
+    if (isPM && h !== 12) h += 12;
+    if (!isPM && h === 12) h = 0;
+  }
+  return {
+    hours: h,
+    minutes: parseInt(mi, 10),
+    text: `${String(h).padStart(2, "0")}:${mi}`
+  };
+}
+
 function parseDuration(durStr) {
-  if (!durStr) return { hours: 0, minutes: 0 };
+  const s = normalizeEbirdText(durStr).replace(/（/g, "(").replace(/）/g, ")");
+  if (!s) return { hours: 0, minutes: 0 };
   let hours = 0, minutes = 0;
   // "2 小時(s), 25 分(s)" / "9 小时, 20 分钟" / "2 hour(s), 30 minute(s)"
-  const hMatch = durStr.match(/(\d+)\s*(?:小時|小时|hour)/i);
-  if (hMatch) hours = parseInt(hMatch[1], 10);
-  const mMatch = durStr.match(/(\d+)\s*(?:分鐘|分钟|分|minute)/i);
-  if (mMatch) minutes = parseInt(mMatch[1], 10);
+  const hMatch = s.match(/(\d+(?:\.\d+)?)\s*(?:小時|小时|hours?|hrs?|h)(?:\(s\))?/i);
+  if (hMatch) {
+    const parsedHours = Number(hMatch[1]);
+    hours = Math.floor(parsedHours);
+    minutes += Math.round((parsedHours - hours) * 60);
+  }
+  const mMatch = s.match(/(\d+)\s*(?:分鐘|分钟|minute[s]?|mins?|分|m)(?:\(s\))?/i);
+  if (mMatch) minutes += parseInt(mMatch[1], 10);
   return { hours, minutes };
 }
 
 async function fillTimeAndUpload(cm) {
-  // 1. 解析日期: "2026年03月15日" → "2026-03-15"
-  const dateMatch = (cm.date || "").match(/(\d{4})年(\d{2})月(\d{2})日/);
-  if (!dateMatch) {
+  // 1. 解析日期: "2026年03月15日" / "2026年3月15日" → "2026-03-15"
+  const parsedDate = parseChecklistDate(cm.date || "");
+  if (!parsedDate) {
     setStatus("无法解析日期，请检查 eBird 清单数据。");
     return;
   }
-  const [, y, mo, d] = dateMatch;
-  const startTimePart = cm.startTime || "08:00";
+  const { y, mo, d } = parsedDate;
+  const parsedStart = parseChecklistStartTime(cm.startTime || "08:00");
+  if (!parsedStart) {
+    setStatus("无法解析开始时间，请检查 eBird 清单数据。");
+    return;
+  }
+  const startTimePart = parsedStart.text;
   const startDateTime = `${y}-${mo}-${d} ${startTimePart}`;
 
   // 2. 解析持续时间，计算结束时间
@@ -95,8 +166,7 @@ async function fillTimeAndUpload(cm) {
     setStatus("无法解析持续时间，请检查 eBird 清单数据。");
     return;
   }
-  const [sh, smi] = startTimePart.split(":").map(Number);
-  const startDate = new Date(Number(y), Number(mo) - 1, Number(d), sh, smi);
+  const startDate = new Date(Number(y), Number(mo) - 1, Number(d), parsedStart.hours, parsedStart.minutes);
   startDate.setMinutes(startDate.getMinutes() + dur.hours * 60 + dur.minutes);
   const endDateTime = [
     startDate.getFullYear(),

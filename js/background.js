@@ -57,6 +57,104 @@ function pickIndex(header, nameOrNames) {
   return -1;
 }
 
+function normalizeEbirdText(text) {
+  return String(text ?? "")
+    .trim()
+    .replace(/[\u00a0\u202f]/g, " ")
+    .replace(/\s+/g, " ");
+}
+
+const EN_MONTHS = {
+  jan: "01",
+  january: "01",
+  feb: "02",
+  february: "02",
+  mar: "03",
+  march: "03",
+  apr: "04",
+  april: "04",
+  may: "05",
+  jun: "06",
+  june: "06",
+  jul: "07",
+  july: "07",
+  aug: "08",
+  august: "08",
+  sep: "09",
+  sept: "09",
+  september: "09",
+  oct: "10",
+  october: "10",
+  nov: "11",
+  november: "11",
+  dec: "12",
+  december: "12"
+};
+
+function formatEbirdDate(rawDate) {
+  const s = normalizeEbirdText(rawDate);
+  if (!s) return "";
+
+  let m = s.match(/^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日$/);
+  if (!m) m = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/);
+  if (m) {
+    return `${m[1]}年${String(m[2]).padStart(2, "0")}月${String(m[3]).padStart(2, "0")}日`;
+  }
+
+  m = s.match(/^([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})$/);
+  if (m) {
+    const month = EN_MONTHS[m[1].toLowerCase()];
+    if (month) return `${m[3]}年${month}月${String(m[2]).padStart(2, "0")}日`;
+  }
+
+  m = s.match(/^(\d{1,2})\s+([A-Za-z]+)\.?,?\s+(\d{4})$/);
+  if (m) {
+    const month = EN_MONTHS[m[2].toLowerCase()];
+    if (month) return `${m[3]}年${month}月${String(m[1]).padStart(2, "0")}日`;
+  }
+
+  return s;
+}
+
+function formatEbirdStartTime(rawTime) {
+  const s = normalizeEbirdText(rawTime).replace(/：/g, ":");
+  if (!s) return "";
+
+  let h;
+  let mi;
+  let isPM = false;
+  let is12Hour = false;
+
+  let m = s.match(/^(\d{1,2}):(\d{2})\s*([AP]\.?M\.?)$/i);
+  if (m) {
+    h = parseInt(m[1], 10);
+    mi = m[2];
+    isPM = m[3].replace(/\./g, "").toUpperCase() === "PM";
+    is12Hour = true;
+  } else {
+    m = s.match(/^(上午|下午)\s*(\d{1,2}):(\d{2})$/);
+    if (m) {
+      h = parseInt(m[2], 10);
+      mi = m[3];
+      isPM = m[1] === "下午";
+      is12Hour = true;
+    } else {
+      m = s.match(/^(\d{1,2}):(\d{2})$/);
+      if (m) {
+        h = parseInt(m[1], 10);
+        mi = m[2];
+      }
+    }
+  }
+
+  if (h == null) return s;
+  if (is12Hour) {
+    if (isPM && h !== 12) h += 12;
+    if (!isPM && h === 12) h = 0;
+  }
+  return `${String(h).padStart(2, "0")}:${mi}`;
+}
+
 function buildDownloadUrl(subID) {
   const u = new URL("https://ebird.org/checklist/download");
   u.searchParams.set("subID", subID);
@@ -259,55 +357,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sharedLocation = idxLocation >= 0 ? first[idxLocation] ?? "" : "";
     }
 
-    // 日期格式化为 yyyy年MM月dd日
-    // 中文 CSV: "2026-3-15"    英文 CSV: "Mar 15, 2026"
-    const MONTH_MAP = {
-      Jan: "01", Feb: "02", Mar: "03", Apr: "04", May: "05", Jun: "06",
-      Jul: "07", Aug: "08", Sep: "09", Oct: "10", Nov: "11", Dec: "12"
-    };
-    let formattedDate = sharedDate;
-    if (sharedDate) {
-      let y, m, d;
-      const isoDash = sharedDate.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
-      const enDate = sharedDate.match(/^([A-Za-z]{3})\s+(\d{1,2}),?\s+(\d{4})$/);
-      if (isoDash) {
-        [, y, m, d] = isoDash;
-      } else if (enDate) {
-        y = enDate[3];
-        m = MONTH_MAP[enDate[1]] || enDate[1];
-        d = enDate[2];
-      }
-      if (y) {
-        formattedDate = `${y}年${String(m).padStart(2, "0")}月${String(d).padStart(2, "0")}日`;
-      }
-    }
-
-    // 时间格式化为 24 小时制 HH:mm
-    // 中文 CSV: "下午2:43"    英文 CSV: "2:43 PM"
-    let formattedStart = sharedStart;
-    if (sharedStart) {
-      let h, mi, isPM = false;
-      const en12 = sharedStart.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
-      const cn12 = sharedStart.match(/^(上午|下午)(\d{1,2}):(\d{2})$/);
-      const h24 = sharedStart.match(/^(\d{1,2}):(\d{2})$/);
-      if (en12) {
-        h = parseInt(en12[1], 10);
-        mi = en12[2];
-        isPM = en12[3].toUpperCase() === "PM";
-      } else if (cn12) {
-        h = parseInt(cn12[2], 10);
-        mi = cn12[3];
-        isPM = cn12[1] === "下午";
-      } else if (h24) {
-        h = parseInt(h24[1], 10);
-        mi = h24[2];
-      }
-      if (h != null) {
-        if (isPM && h !== 12) h += 12;
-        if (!isPM && h === 12 && (en12 || cn12)) h = 0;
-        formattedStart = `${String(h).padStart(2, "0")}:${mi}`;
-      }
-    }
+    // 日期格式化为 yyyy年MM月dd日；开始时间格式化为 24 小时制 HH:mm
+    const formattedDate = formatEbirdDate(sharedDate);
+    const formattedStart = formatEbirdStartTime(sharedStart);
 
     const zheng = await loadZhengTable();
     const exception = await loadExceptionTable();
