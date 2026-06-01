@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>eBird to BirdReportCN</title>
+    <style>
+      /* ========== 字号全局变量（只需在这里修改） ========== */
+      :root {
+        --font-size-base: 14px;      /* 基础字号：表格、提示、状态等 */
+        --font-size-large: 15px;      /* 大字号：按钮、输入框、标签卡片主文字 */
+        --font-size-small: 13px;      /* 小字号：标签卡片鸟种数 */
+        --font-size-timing: 11px;     /* 计时小字字号 */
+        --panel-side-padding: 8px;    /* 内容左右留白（可手动调） */
+      }
+      /* ================================================== */
+      
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+          "Helvetica Neue", Arial, "Noto Sans", "Apple Color Emoji",
+          "Segoe UI Emoji";
+        margin: 0 auto;
+        padding: 12px var(--panel-side-padding) 24px;
+        width: 95%;
+        box-sizing: border-box;
+        max-height: 100vh;
+        overflow-y: auto;
+        overflow-x: hidden;
+      }
+      .row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        margin-top: 10px;
+      }
+      .tab-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 10px;
+        /* max-height: 220px; */
+        overflow-y: auto;
+      }
+      .tab-card {
+        border-radius: 10px;
+        border: 1px solid #e0e0e0;
+        padding: 8px 10px;
+        background: #fafafa;
+        cursor: pointer;
+        transition: background 0.12s ease, border-color 0.12s ease,
+          box-shadow 0.12s ease, transform 0.06s ease;
+      }
+      .tab-card:hover {
+        background: #f3f6fc;
+        border-color: #d2e3fc;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+        transform: translateY(-0.5px);
+      }
+      .tab-card.selected {
+        border-color: #137333;
+        background: #e6f4ea;
+        box-shadow: 0 1px 3px rgba(19, 115, 51, 0.2);
+      }
+      .tab-date {
+        font-size: var(--font-size-large);
+        font-weight: 600;
+        color: #1f1f1f;
+      }
+      .tab-location {
+        margin-top: 2px;
+        font-size: var(--font-size-large);
+        color: #202124;
+        overflow-wrap: anywhere;
+      }
+      .tab-species {
+        margin-top: 2px;
+        font-size: var(--font-size-small);
+        color: #5f6368;
+        overflow-wrap: anywhere;
+      }
+      #matchFlowchart {
+        display: flex;
+        justify-content: center;
+      }
+      #matchFlowchart img {
+        max-width: 500px;
+        height: auto;
+      }
+      input {
+        width: 100%;
+        padding: 8px;
+        border: 1px solid #ccc;
+        border-radius: 8px;
+        font-size: var(--font-size-large);
+      }
+      button {
+        padding: 8px 10px;
+        border: 0;
+        border-radius: 8px;
+        background: #1a73e8;
+        color: #fff;
+        cursor: pointer;
+        font-size: var(--font-size-large);
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+      .back-btn {
+        background: #5f6368;
+        font-size: var(--font-size-base);
+        padding: 4px 8px;
+      }
+      #fetchBtn {
+        min-width: 80px;
+        /* color:#137333; */
+        background-color: #137333;
+      }
+      #exportXlsBtn {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 2px;
+      }
+      #exportXlsBtn .export-btn-hint {
+        font-size: var(--font-size-timing);
+        opacity: 0.9;
+      }
+      .hint {
+        color: #555;
+        font-size: var(--font-size-base);
+        line-height: 1.35;
+      }
+      .hint-big {
+        font-size: calc(var(--font-size-large) + 1px);
+        font-weight: 500;
+        color: #b02424;
+        white-space: pre-line;
+        margin-bottom: 4px;
+      }
+      .hint-match-logic {
+        font-size: var(--font-size-large);
+        font-weight: 500;
+        color: #000000;
+        white-space: pre-line;
+        margin-top: 8px;
+      }
+      .status {
+        margin-top: 10px;
+        font-size: var(--font-size-base);
+        color: #111;
+        white-space: pre-wrap;
+      }
+      #tableSection {
+        min-height: 0;
+        padding-bottom: 18px;
+      }
+      .section-green {
+        margin-top: 10px;
+        padding: 8px;
+        border-radius: 10px;
+        background: #e6f4ea;
+        border: 1px solid #b7e1cd;
+      }
+      .section-green-title {
+        font-size: var(--font-size-base);
+        font-weight: 600;
+        color: #137333;
+        margin-bottom: 4px;
+      }
+      .green-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: var(--font-size-base);
+      }
+      .green-table th,
+      .green-table td {
+        padding: 2px 4px;
+        text-align: left;
+      }
+      .green-table th {
+        color: #137333;
+        border-bottom: 1px solid #cde7d8;
+        font-weight: 600;
+      }
+      .green-table td {
+        border-bottom: 1px solid #dfeee6;
+      }
+      .green-table tr:last-child td {
+        border-bottom: none;
+      }
+      .main-table {
+        display: grid;
+        grid-template-columns: auto 1fr auto;
+        width: 100%;
+        margin-top: 10px;
+        font-size: var(--font-size-base);
+      }
+      .main-table thead,
+      .main-table tbody,
+      .main-table tr {
+        display: contents;
+      }
+      .main-table th,
+      .main-table td {
+        padding: 5px 6px;
+        text-align: left;
+        vertical-align: top;
+      }
+      .main-table th {
+        position: sticky;
+        top: 0;
+        background: #fff;
+        border-bottom: 1px solid #e0e0e0;
+        font-weight: 600;
+        z-index: 1;
+      }
+      /* 每行浅白色分隔线（在彩色底上更清晰） */
+      .main-table tbody td {
+        border-bottom: 2px solid rgba(255, 255, 255, 0.85);
+      }
+      .main-table tbody tr:last-child > * {
+        border-bottom: none;
+      }
+      /* display:contents 使 tr 不生成盒子，背景色需设在单元格上 */
+      .row-green > * {
+        background: #e6f4ea;
+      }
+      .row-yellow > * {
+        background: #fff7d6;
+      }
+      .row-red > * {
+        background: #fce8e6;
+      }
+      .row-blue > * {
+        background: #e8f0fe;
+      }
+      .legend-chip {
+        display: inline-block;
+        padding: 2px 6px;
+        border-radius: 4px;
+        margin: 0 2px;
+      }
+      .subline {
+        margin-top: 2px;
+        color: #202124;
+        font-size: var(--font-size-base);
+        line-height: 1.25;
+      }
+      .nowrap {
+        white-space: nowrap;
+      }
+      /* 表格列宽（三列：数量/鸟种/操作） */
+      .main-table th.col-count,
+      .main-table td.col-count {
+        text-align: right;
+        white-space: nowrap;
+        padding-right: 8px;
+      }
+
+      .col-species {
+        min-width: 0;
+        overflow: hidden;
+      }
+      .col-actions {
+        white-space: nowrap;
+        vertical-align: top;
+        padding-top: 5px;
+      }
+      .actions-btn-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        align-items: flex-start;
+      }
+      .exclude-btn {
+        background: #dadce0;
+        color: #3c4043;
+        font-size: var(--font-size-small);
+        padding: 3px 6px;
+        width: auto;
+        white-space: nowrap;
+      }
+      .row-excluded .col-count,
+      .row-excluded .col-species {
+        text-decoration: line-through;
+      }
+      .muted {
+        color: #5f6368; /* 浅黑色 */
+      }
+      .arrow {
+        color: #1a73e8;
+        font-weight: 600;
+      }
+      .species-cell {
+        min-width: 0;
+      }
+      .species-cn-block {
+        line-height: 1.3;
+      }
+      .species-latin-block {
+        margin-top: 2px;
+        line-height: 1.25;
+      }
+      .species-main {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0 4px;
+        min-width: 0;
+      }
+      .species-chunk {
+        display: inline-block;
+        max-width: 100%;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .latin-text {
+        font-style: italic;
+      }
+      .revise-btn {
+        background: #81c995;
+        color: #1e3a2a;
+        font-size: var(--font-size-small);
+        padding: 3px 6px;
+        width: auto;
+        white-space: nowrap;
+      }
+      .undo-btn {
+        background: #f28b82;
+        color: #5c1a1a;
+        font-size: var(--font-size-small);
+        padding: 3px 6px;
+        width: auto;
+        white-space: nowrap;
+      }
+      .revise-input-slot {
+        margin-top: 4px;
+      }
+      .revise-input-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 4px;
+      }
+      .revise-input-wrap {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        border: 1px solid #ccc;
+        border-radius: 8px;
+        overflow: hidden;
+        background: #fff;
+      }
+      .revise-input-wrap .revise-input {
+        flex: 1;
+        border: none;
+        padding: 6px 8px;
+        font-size: var(--font-size-base);
+      }
+      .revise-input-wrap .revise-input:focus {
+        outline: none;
+      }
+      .confirm-revise-btn {
+        background: #8ab4f8;
+        color: #1a1a1a;
+        font-size: var(--font-size-small);
+        padding: 6px 10px;
+        margin: 2px;
+        border-radius: 6px;
+      }
+      .revise-hint {
+        margin-top: 4px;
+        font-size: var(--font-size-small);
+        color: #c5221f;
+      }
+      .timing {
+        margin-top: 10px;
+        font-size: var(--font-size-timing);
+        color: #9aa0a6;
+        user-select: text;
+      }
+      code {
+        background: #f5f5f5;
+        padding: 1px 4px;
+        border-radius: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="noTabHint" class="hint" style="display:none;"></div>
+    <!-- <div class="row" style="align-items:center; gap:6px; margin-bottom:4px;">
+      <span style="font-size:var(--font-size-large);font-weight: 500; color: #000000; white-space:nowrap;">点击打开：</span>
+      <button id="openEbird" style="background:#137333; font-size:var(--font-size-base); padding:8px 16px;">eBird清单</button>
+      <button id="openBirdreport" style="background:#1a73e8; font-size:var(--font-size-base); padding:8px 16px;">记录中心</button>
+    </div> -->
+    <div id="actionRow" class="row" style="justify-content: flex-start;">
+      <span style="font-size:var(--font-size-large);font-weight: 500; color: #000000; white-space:nowrap;">点击打开：</span>
+      <button id="openEbird" style="background:#137333; font-size:var(--font-size-base); padding:8px 16px;">eBird清单</button>
+      <button id="openBirdreport" style="background:#1a73e8; font-size:var(--font-size-base); padding:8px 16px;">记录中心</button>
+      <button id="fetchBtn">    转   换    </button>
+      <!-- <button id="birdreportCheckBtn" style="background:#5f6368;">BirdReport 检测</button>
+      <button id="birdreportUploadTestBtn" style="background:#5f6368;">上传测试</button> -->
+      <button id="refreshBtn" style="background:#5f6368;">刷新列表</button>
+      <div class="hint-match-logic">
+        选择ebird清单后点击转换按钮，程序会自动将清单转换为郑四中文名。
+      </div>
+    </div>
+
+    <!-- <div class="hint-match-logic">
+      选择ebird清单后点击转换按钮，程序会自动将清单转换为郑四中文名。
+    </div> -->
+
+    <div id="selectSection">
+      
+      <div id="tabList" class="tab-list"></div>
+      <!-- <div class="row">
+        <input
+          id="checklistInput"
+          placeholder="（可选）粘贴 checklist URL 或 subID（例如 S123456789）"
+        />
+      </div> -->
+      <div class="hint-match-logic">
+        程序使用的物种匹配逻辑如下：
+      </div>
+      <div id="matchFlowchart">
+        <img src="data/flowchart.svg" alt="匹配流程图"/>
+      </div>
+      <div class="hint">
+        <!-- 选中一个 eBird 清单 卡片，点击“转换”按钮，即可将清单转换为郑4.0中文名和拉丁名。
+        <br />
+        转换逻辑是优先匹配拉丁名，再检查中文名是否一致，若一致称为<span style="background:#e6f4ea">完全匹配</span>，否则为<span style="background:#fff7d6">不完全匹配</span>。
+        <br />
+        若无法找到拉丁名则匹配中文名，也算作<span style="background:#fff7d6">不完全匹配</span>。
+        <br />
+        中文名与拉丁名皆不一致的视为<span style="background:#fce8e6">无法匹配</span>，需要用户自行订正。
+        白眉田鸡，
+        黄苇鳽，
+        黑鳽，
+        毛腿渔鸮，
+        白项凤鹛，
+        爪哇禾雀 程序自动给出<span style="background:#e8f0fe">建议订正值</span>。
+        <br /> -->
+        对于 蒙古银鸥（eBird）、织女银鸥（eBird）、海南画眉（郑四）、中华长尾雀（郑四）、四川林鸮（郑四）、沙白喉林莺（郑四）等物种，请用户自行留意其转换策略，也欢迎向作者提出建议：ebird2birdreportcn@outlook.com
+        <!-- <br />
+        或手动输入清单地址，例：<code>https://ebird.org/checklist/S123456789</code> -->
+      </div> 
+    </div>
+    <div id="resultSection" style="display:none;">
+      <div id="resultHeader"></div>
+    </div>
+    <div id="status" class="status"></div>
+    <div id="tableSection"></div>
+    
+    <script src="js/lib/xlsx.full.min.js"></script>
+    <script src="js/sidepanel.js"></script>
+  </body>
+</html>
+

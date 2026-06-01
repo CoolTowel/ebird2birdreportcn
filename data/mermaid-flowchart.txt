@@ -1,0 +1,21 @@
+flowchart TD
+A{{匹配郑四拉丁名}}
+    A -->|成功| B{{核对中文名}}
+B --> |一致| C(完全匹配)
+B --> |不一致| D(不完全匹配)
+A --> |失败| E{{匹配中文名}}
+    E --> |成功| D(不完全匹配)
+    E --> |失败| F{{是否黄苇鳽等}}
+    F --> |是| G(提供建议值)
+    F --> |否| H(无法匹配)
+    H --> J(用户修订)
+    D --> I(用户核查)
+
+    style A fill:#efefef
+    style B fill:#efefef
+style E fill:#efefef
+style F fill:#efefef
+
+    style C fill:#e6f4ea
+style D fill:#fff7d6
+style H fill:#fce8e6
