@@ -143,27 +143,27 @@ function parseDuration(durStr) {
   return { hours, minutes };
 }
 
-async function fillTimeAndUpload(cm) {
+async function fillTimeAndUpload(cm, reportStatus = setStatus) {
   // 在任何异步操作前固定本次上传内容，避免操作期间修订或切换清单导致串单。
   const exportRows = buildExportRows(currentDisplayRows, revisions, excludedFromExport);
   if (exportRows.length === 0) {
-    setStatus("没有可导出的鸟种记录。");
+    reportStatus("没有可导出的鸟种记录。");
     return;
   }
   if (typeof XLSX === "undefined" || !XLSX.utils) {
-    setStatus("上传失败：SheetJS 未加载，请检查后重试。");
+    reportStatus("上传失败：SheetJS 未加载，请检查后重试。");
     return;
   }
   // 1. 解析日期: "2026年03月15日" / "2026年3月15日" → "2026-03-15"
   const parsedDate = parseChecklistDate(cm.date || "");
   if (!parsedDate) {
-    setStatus("无法解析日期，请检查 eBird 清单数据。");
+    reportStatus("无法解析日期，请检查 eBird 清单数据。");
     return;
   }
   const { y, mo, d } = parsedDate;
   const parsedStart = parseChecklistStartTime(cm.startTime || "");
   if (!parsedStart) {
-    setStatus("无法解析开始时间，请检查 eBird 清单数据。");
+    reportStatus("无法解析开始时间，请检查 eBird 清单数据。");
     return;
   }
   const startTimePart = parsedStart.text;
@@ -172,7 +172,7 @@ async function fillTimeAndUpload(cm) {
   // 2. 解析持续时间，计算结束时间
   const dur = parseDuration(cm.duration || "");
   if (dur.hours === 0 && dur.minutes === 0) {
-    setStatus("无法解析持续时间，请检查 eBird 清单数据。");
+    reportStatus("无法解析持续时间，请检查 eBird 清单数据。");
     return;
   }
   const startDate = new Date(Number(y), Number(mo) - 1, Number(d), parsedStart.hours, parsedStart.minutes);
@@ -196,12 +196,12 @@ async function fillTimeAndUpload(cm) {
     }
   });
   if (!brTab) {
-    setStatus("请先打开中国观鸟记录中心的「创建记录」页面。");
+    reportStatus("请先打开中国观鸟记录中心的「创建记录」页面。");
     return;
   }
 
   // 4. 填写时间
-  setStatus("正在填写时间...");
+  reportStatus("正在填写时间...");
   try {
     const fillResults = await chrome.scripting.executeScript({
       target: { tabId: brTab.id, allFrames: true },
@@ -216,16 +216,16 @@ async function fillTimeAndUpload(cm) {
       args: [startDateTime, endDateTime],
     });
     if (!fillResults.some(r => r.result === true)) {
-      setStatus("未找到时间输入框，请确认已打开「创建记录」页面。");
+      reportStatus("未找到时间输入框，请确认已打开「创建记录」页面。");
       return;
     }
   } catch (e) {
-    setStatus(`填写时间失败：${e.message}`);
+    reportStatus(`填写时间失败：${e.message}`);
     return;
   }
 
   // 5. 点击"下一步，导入鸟种"
-  setStatus("正在提交并跳转到导入页面...");
+  reportStatus("正在提交并跳转到导入页面...");
   try {
     const clickResults = await chrome.scripting.executeScript({
       target: { tabId: brTab.id, allFrames: true },
@@ -237,16 +237,16 @@ async function fillTimeAndUpload(cm) {
       },
     });
     if (!clickResults.some(r => r.result === true)) {
-      setStatus("未找到「下一步，导入鸟种」按钮，请检查创建记录页面。");
+      reportStatus("未找到「下一步，导入鸟种」按钮，请检查创建记录页面。");
       return;
     }
   } catch (e) {
-    setStatus(`点击提交失败：${e.message}`);
+    reportStatus(`点击提交失败：${e.message}`);
     return;
   }
 
   // 6. 等待 import.html 加载（轮询检测上传控件出现）
-  setStatus("等待导入页面加载...");
+  reportStatus("等待导入页面加载...");
   let uploadReady = false;
   for (let i = 0; i < 6; i++) {
     await new Promise(r => setTimeout(r, 500));
@@ -259,12 +259,12 @@ async function fillTimeAndUpload(cm) {
     } catch (_) {}
   }
   if (!uploadReady) {
-    setStatus("等待导入页面超时，请检查观鸟记录中心页面。");
+    reportStatus("等待导入页面超时，请检查观鸟记录中心页面。");
     return;
   }
 
   // 7. 生成 XLS 并上传
-  setStatus("正在上传 XLS...");
+  reportStatus("正在上传 XLS...");
   const sheetRows = [["中文名", "数量"], ...exportRows.map(r => [r.chineseName, r.count])];
   const ws = XLSX.utils.aoa_to_sheet(sheetRows);
   const wb = XLSX.utils.book_new();
@@ -295,12 +295,12 @@ async function fillTimeAndUpload(cm) {
       args: [base64Data, fileName],
     });
     if (uploadResults.some(r => r.result === true)) {
-      setStatus(`已填写时间：${startDateTime} → ${endDateTime}，已选择 XLS 并触发上传，请在记录中心确认导入结果。`);
+      reportStatus(`已填写时间：${startDateTime} → ${endDateTime}，已选择 XLS 并触发上传，请在记录中心确认导入结果。`);
     } else {
-      setStatus("XLS 上传失败：未找到上传控件。");
+      reportStatus("XLS 上传失败：未找到上传控件。");
     }
   } catch (e) {
-    setStatus(`上传失败：${e.message}`);
+    reportStatus(`上传失败：${e.message}`);
   }
 }
 
@@ -890,12 +890,22 @@ function renderMainTable(rows, subID, timings, tabInfo, csvMeta) {
   container.appendChild(table);
 
   const speciesCountEl = document.createElement("div");
-  speciesCountEl.className = "timing";
-  speciesCountEl.style.marginTop = "8px";
-  speciesCountEl.style.marginBottom = "4px";
-  speciesCountEl.style.fontSize = "var(--font-size-base)";
-  speciesCountEl.style.color = "#333";
+  speciesCountEl.className = "export-summary";
   container.appendChild(speciesCountEl);
+
+  const durationEl = document.createElement("div");
+  durationEl.className = "export-summary";
+  const duration = parseDuration(cm.duration || "");
+  const durationHours = duration.hours + duration.minutes / 60;
+  durationEl.textContent = Number.isFinite(durationHours) && durationHours > 0
+    ? `eBird计时时间：${durationHours.toFixed(1)} 小时`
+    : "eBird计时时间：未提供或无法解析";
+  container.appendChild(durationEl);
+
+  const uploadStatusEl = document.createElement("div");
+  uploadStatusEl.className = "status upload-status";
+  uploadStatusEl.setAttribute("role", "status");
+  const showUploadStatus = (message) => { uploadStatusEl.textContent = message || ""; };
 
   const fillUploadWrap = document.createElement("div");
   fillUploadWrap.className = "row";
@@ -907,9 +917,10 @@ function renderMainTable(rows, subID, timings, tabInfo, csvMeta) {
   fillUploadBtn.addEventListener("click", () => {
     if (uploading) return;
     uploading = true;
+    setStatus("");
     updateExportBtn();
-    fillTimeAndUpload(cm)
-      .catch((error) => setStatus(`上传失败：${error.message || String(error)}`))
+    fillTimeAndUpload(cm, showUploadStatus)
+      .catch((error) => showUploadStatus(`上传失败：${error.message || String(error)}`))
       .finally(() => { uploading = false; updateExportBtn(); });
   });
   fillUploadWrap.appendChild(fillUploadBtn);
@@ -927,6 +938,7 @@ function renderMainTable(rows, subID, timings, tabInfo, csvMeta) {
   });
   btnWrap.appendChild(exportBtn);
   container.appendChild(btnWrap);
+  container.appendChild(uploadStatusEl);
 
   function updateExportBtn() {
     const n = buildExportRows(currentDisplayRows, revisions, excludedFromExport).length;
