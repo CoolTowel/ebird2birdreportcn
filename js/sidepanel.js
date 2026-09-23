@@ -8,6 +8,7 @@ let selectedChecklistUrl = "";
 let currentDisplayRows = [];
 let revisions = new Map(); // rowIndex -> { zhengCn, zhengLatin }
 let excludedFromExport = new Set(); // rowIndex -> 不输出到 xls
+let checklistViewVersion = 0;
 
 function formatNowForFileName() {
   const d = new Date();
@@ -31,17 +32,12 @@ function buildExportRows(rows, revMap, excludedSet) {
     let chineseName = "";
     let count = r.countDisplay ?? r.countRaw ?? "";
     if (count === "1 (X)") count = "1";
-    if (t === 1 || t === 2 || t === 3 || t === 5) {
-      chineseName =
-        t === 3 || t === 5
-          ? (r.zhengCn || r.ebirdChineseClean || r.ebirdChineseDisplay || r.ebirdSpeciesRaw || "")
-          : (r.ebirdChineseClean || r.zhengCn || r.ebirdChineseDisplay || r.ebirdSpeciesRaw || "");
-      result.push({ chineseName, count });
-    } else if (t === 4 && rev.has(idx)) {
-      const v = rev.get(idx);
-      chineseName = v.zhengCn || "";
-      result.push({ chineseName, count });
+    if (rev.has(idx)) {
+      chineseName = rev.get(idx).zhengCn || "";
+    } else if (t === 1 || t === 2 || t === 3 || t === 5) {
+      chineseName = r.zhengCn || "";
     }
+    if (chineseName) result.push({ chineseName, count });
   });
   return result;
 }
@@ -78,6 +74,8 @@ function parseChecklistDate(dateStr) {
   const s = normalizeEbirdText(dateStr);
   const m = s.match(/^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日$/);
   if (!m) return null;
+  const date = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (date.getFullYear() !== Number(m[1]) || date.getMonth() !== Number(m[2]) - 1 || date.getDate() !== Number(m[3])) return null;
   return {
     y: m[1],
     mo: String(m[2]).padStart(2, "0"),
@@ -117,6 +115,7 @@ function parseChecklistStartTime(timeStr) {
   }
 
   if (h == null) return null;
+  if (Number(mi) > 59 || (is12Hour ? h < 1 || h > 12 : h > 23)) return null;
   if (is12Hour) {
     if (isPM && h !== 12) h += 12;
     if (!isPM && h === 12) h = 0;
@@ -145,6 +144,16 @@ function parseDuration(durStr) {
 }
 
 async function fillTimeAndUpload(cm) {
+  // 在任何异步操作前固定本次上传内容，避免操作期间修订或切换清单导致串单。
+  const exportRows = buildExportRows(currentDisplayRows, revisions, excludedFromExport);
+  if (exportRows.length === 0) {
+    setStatus("没有可导出的鸟种记录。");
+    return;
+  }
+  if (typeof XLSX === "undefined" || !XLSX.utils) {
+    setStatus("上传失败：SheetJS 未加载，请检查后重试。");
+    return;
+  }
   // 1. 解析日期: "2026年03月15日" / "2026年3月15日" → "2026-03-15"
   const parsedDate = parseChecklistDate(cm.date || "");
   if (!parsedDate) {
@@ -152,7 +161,7 @@ async function fillTimeAndUpload(cm) {
     return;
   }
   const { y, mo, d } = parsedDate;
-  const parsedStart = parseChecklistStartTime(cm.startTime || "08:00");
+  const parsedStart = parseChecklistStartTime(cm.startTime || "");
   if (!parsedStart) {
     setStatus("无法解析开始时间，请检查 eBird 清单数据。");
     return;
@@ -178,7 +187,14 @@ async function fillTimeAndUpload(cm) {
 
   // 3. 找到 birdreport.cn 标签页
   const allTabs = await chrome.tabs.query({ currentWindow: true });
-  const brTab = allTabs.find(t => t.url?.includes("birdreport.cn/member"));
+  const brTab = allTabs.find(t => {
+    try {
+      const url = new URL(t.url);
+      return url.origin === "https://www.birdreport.cn" && url.pathname.startsWith("/member/");
+    } catch (_) {
+      return false;
+    }
+  });
   if (!brTab) {
     setStatus("请先打开中国观鸟记录中心的「创建记录」页面。");
     return;
@@ -211,7 +227,7 @@ async function fillTimeAndUpload(cm) {
   // 5. 点击"下一步，导入鸟种"
   setStatus("正在提交并跳转到导入页面...");
   try {
-    await chrome.scripting.executeScript({
+    const clickResults = await chrome.scripting.executeScript({
       target: { tabId: brTab.id, allFrames: true },
       world: "MAIN",
       func: () => {
@@ -220,6 +236,10 @@ async function fillTimeAndUpload(cm) {
         return false;
       },
     });
+    if (!clickResults.some(r => r.result === true)) {
+      setStatus("未找到「下一步，导入鸟种」按钮，请检查创建记录页面。");
+      return;
+    }
   } catch (e) {
     setStatus(`点击提交失败：${e.message}`);
     return;
@@ -244,11 +264,6 @@ async function fillTimeAndUpload(cm) {
   }
 
   // 7. 生成 XLS 并上传
-  const exportRows = buildExportRows(currentDisplayRows, revisions, excludedFromExport);
-  if (exportRows.length === 0) {
-    setStatus("没有可导出的鸟种记录。");
-    return;
-  }
   setStatus("正在上传 XLS...");
   const sheetRows = [["中文名", "数量"], ...exportRows.map(r => [r.chineseName, r.count])];
   const ws = XLSX.utils.aoa_to_sheet(sheetRows);
@@ -280,7 +295,7 @@ async function fillTimeAndUpload(cm) {
       args: [base64Data, fileName],
     });
     if (uploadResults.some(r => r.result === true)) {
-      setStatus(`完成！${startDateTime} → ${endDateTime}，XLS 已上传。`);
+      setStatus(`已填写时间：${startDateTime} → ${endDateTime}，已选择 XLS 并触发上传，请在记录中心确认导入结果。`);
     } else {
       setStatus("XLS 上传失败：未找到上传控件。");
     }
@@ -336,7 +351,12 @@ async function getActiveTab() {
 }
 
 function isEbirdChecklistUrl(url) {
-  return typeof url === "string" && /https:\/\/ebird\.org\/checklist\/S\d+/i.test(url);
+  try {
+    const parsed = new URL(url);
+    return parsed.origin === "https://ebird.org" && /^\/checklist\/S\d+\/?$/.test(parsed.pathname);
+  } catch (_) {
+    return false;
+  }
 }
 
 function parseTitleMeta(title) {
@@ -354,6 +374,10 @@ function parseTitleMeta(title) {
 }
 
 async function loadChecklistTabs() {
+  checklistViewVersion++;
+  currentDisplayRows = [];
+  revisions = new Map();
+  excludedFromExport = new Set();
   $("actionRow").style.display = "";
   $("selectSection").style.display = "";
   $("resultSection").style.display = "none";
@@ -442,6 +466,7 @@ async function loadChecklistTabs() {
 }
 
 async function run() {
+  const viewVersion = checklistViewVersion;
   const subID = normalizeToSubId(selectedChecklistUrl);
   if (!subID) {
     setStatus(
@@ -450,21 +475,25 @@ async function run() {
     return;
   }
 
-  const tab = await getActiveTab();
-  if (!tab?.id) {
-    setStatus("找不到当前标签页。");
-    return;
-  }
-
   $("fetchBtn").disabled = true;
   setStatus(`正在下载 eBird 清单 CSV：${subID}\n`);
 
   try {
+    const tabs = await chrome.tabs.query({ currentWindow: true });
+    if (viewVersion !== checklistViewVersion) return;
+    const usedTab = tabs.find(
+      (t) => isEbirdChecklistUrl(t.url) && normalizeToSubId(t.url) === subID
+    );
+    if (!usedTab) {
+      setStatus("所选清单标签页已关闭或已跳转，请刷新列表后重试。");
+      return;
+    }
     const resp = await chrome.runtime.sendMessage({
       type: "FETCH_EBIRD_CHECKLIST",
       subID,
-      tabId: tab.id
+      tabId: usedTab.id
     });
+    if (viewVersion !== checklistViewVersion) return;
 
     if (!resp?.ok) {
       setStatus(`失败：${resp?.error || "未知错误"}`);
@@ -473,15 +502,11 @@ async function run() {
 
     setStatus(`完成：共 ${resp.rowCount} 行。`);
 
-    const tabs = await chrome.tabs.query({ currentWindow: true });
-    const usedTab = tabs.find(
-      (t) => isEbirdChecklistUrl(t.url) && normalizeToSubId(t.url) === subID
-    );
-    const tabInfo = usedTab
-      ? { url: usedTab.url, title: usedTab.title || usedTab.url }
-      : { url: `https://ebird.org/checklist/${subID}`, title: subID };
+    const tabInfo = { url: usedTab.url, title: usedTab.title || usedTab.url };
 
     renderMainTable(resp.displayRows || [], subID, resp.timings, tabInfo, resp.meta);
+  } catch (error) {
+    if (viewVersion === checklistViewVersion) setStatus(`转换失败：${error.message || String(error)}`);
   } finally {
     $("fetchBtn").disabled = false;
   }
@@ -492,12 +517,13 @@ $("fetchBtn").addEventListener("click", run);
 function renderMainTable(rows, subID, timings, tabInfo, csvMeta) {
   const container = $("tableSection");
   container.innerHTML = "";
+  currentDisplayRows = rows || [];
+  revisions = new Map();
+  excludedFromExport = new Set();
 
   if (!rows || rows.length === 0) {
     return;
   }
-
-  currentDisplayRows = rows;
 
   const cm = csvMeta || {};
   const dateDisplay = cm.date || "";
@@ -545,8 +571,6 @@ function renderMainTable(rows, subID, timings, tabInfo, csvMeta) {
   card.appendChild(spEl);
   resultHeader.appendChild(card);
   $("resultSection").style.display = "";
-  revisions = new Map();
-  excludedFromExport = new Set();
 
   const legend = document.createElement("div");
   legend.className = "table-legend";
@@ -876,12 +900,17 @@ function renderMainTable(rows, subID, timings, tabInfo, csvMeta) {
   const fillUploadWrap = document.createElement("div");
   fillUploadWrap.className = "row";
   const fillUploadBtn = document.createElement("button");
+  let uploading = false;
   fillUploadBtn.id = "fillAndUploadBtn";
   fillUploadBtn.style.background = "#188038";
   fillUploadBtn.textContent = "填入时间并上传 XLS";
   fillUploadBtn.addEventListener("click", () => {
-    fillUploadBtn.disabled = true;
-    fillTimeAndUpload(cm).finally(() => { fillUploadBtn.disabled = false; });
+    if (uploading) return;
+    uploading = true;
+    updateExportBtn();
+    fillTimeAndUpload(cm)
+      .catch((error) => setStatus(`上传失败：${error.message || String(error)}`))
+      .finally(() => { uploading = false; updateExportBtn(); });
   });
   fillUploadWrap.appendChild(fillUploadBtn);
   container.appendChild(fillUploadWrap);
@@ -903,7 +932,7 @@ function renderMainTable(rows, subID, timings, tabInfo, csvMeta) {
     const n = buildExportRows(currentDisplayRows, revisions, excludedFromExport).length;
     speciesCountEl.textContent = `可导出鸟种数：${n}`;
     exportBtn.disabled = n === 0;
-    fillUploadBtn.disabled = n === 0;
+    fillUploadBtn.disabled = uploading || n === 0;
   }
   updateExportBtn();
 
@@ -947,8 +976,10 @@ function renderMainTable(rows, subID, timings, tabInfo, csvMeta) {
       }
       const hintEl = inputSlot?.querySelector(".revise-hint");
       if (hintEl) hintEl.remove();
+      btn.disabled = true;
       try {
         const resp = await chrome.runtime.sendMessage({ type: "LOOKUP_ZHENG_BY_CN", cn: val });
+        if (currentDisplayRows !== rows || tr.parentNode !== tbody) return;
         if (!resp?.ok || !resp.found) {
           if (inputSlot) {
             const hint = document.createElement("div");
@@ -968,6 +999,8 @@ function renderMainTable(rows, subID, timings, tabInfo, csvMeta) {
           hint.textContent = "查询失败，请重试";
           inputSlot.appendChild(hint);
         }
+      } finally {
+        btn.disabled = false;
       }
     }
   });

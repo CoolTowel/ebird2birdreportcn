@@ -1,15 +1,23 @@
-function parseCsvLine(line) {
-  // Minimal RFC4180-ish CSV line parser (handles quotes, commas, escaped quotes)
-  const out = [];
+function parseCsv(text) {
+  // 按完整记录解析；备注中的引号内换行不能被当作新鸟种。
+  const input = String(text).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const records = [];
+  let row = [];
   let cur = "";
   let inQuotes = false;
+  const finishRow = () => {
+    row.push(cur);
+    if (row.some((cell) => cell.trim() !== "")) records.push(row);
+    row = [];
+    cur = "";
+  };
 
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
 
     if (inQuotes) {
       if (ch === '"') {
-        const next = line[i + 1];
+        const next = input[i + 1];
         if (next === '"') {
           cur += '"';
           i++;
@@ -21,37 +29,28 @@ function parseCsvLine(line) {
       }
     } else {
       if (ch === ",") {
-        out.push(cur);
+        row.push(cur);
         cur = "";
-      } else if (ch === '"') {
+      } else if (ch === "\n") {
+        finishRow();
+      } else if (ch === '"' && cur.trim() === "") {
+        cur = "";
         inQuotes = true;
       } else {
         cur += ch;
       }
     }
   }
-  out.push(cur);
-  return out;
-}
-
-function parseCsv(text) {
-  // Normalize newlines; ignore empty trailing lines
-  const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  const nonEmpty = lines.filter((l) => l !== "");
-  if (nonEmpty.length === 0) return { header: [], rows: [] };
-
-  const header = parseCsvLine(nonEmpty[0]);
-  const rows = [];
-  for (let i = 1; i < nonEmpty.length; i++) {
-    rows.push(parseCsvLine(nonEmpty[i]));
-  }
-  return { header, rows };
+  if (inQuotes) throw new Error("CSV 格式错误：引号未闭合，文件可能下载不完整。");
+  finishRow();
+  return { header: records[0] || [], rows: records.slice(1) };
 }
 
 function pickIndex(header, nameOrNames) {
   const names = Array.isArray(nameOrNames) ? nameOrNames : [nameOrNames];
+  const normalized = header.map((name) => normalizeEbirdText(name).toLowerCase());
   for (const n of names) {
-    const idx = header.indexOf(n);
+    const idx = normalized.indexOf(normalizeEbirdText(n).toLowerCase());
     if (idx !== -1) return idx;
   }
   return -1;
@@ -161,6 +160,69 @@ function buildDownloadUrl(subID) {
   return u.toString();
 }
 
+async function downloadChecklistFromTab(tabId, subID) {
+  if (!Number.isInteger(tabId) || tabId < 0) {
+    throw new Error("未指定清单标签页，请刷新列表后重新选择。");
+  }
+  let tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch (_) {
+    throw new Error("清单标签页已关闭，请重新打开清单并刷新列表。");
+  }
+  const tabUrl = new URL(tab.url || "about:blank");
+  if (tabUrl.origin !== "https://ebird.org" ||
+      tabUrl.pathname.replace(/\/$/, "") !== `/checklist/${subID}`) {
+    throw new Error("标签页已离开所选清单，请刷新列表后重试。");
+  }
+
+  // 网站允许用户清单页下载，但可能向扩展后台返回验证页。
+  // 在所选清单页的主环境中发起同源请求，解析与匹配仍留在后台。
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: "MAIN",
+      func: async (expectedSubID, downloadUrl) => {
+        // 注入前后页面可能发生导航，因此在请求前再次确认清单。
+        if (location.origin !== "https://ebird.org" ||
+            location.pathname.replace(/\/$/, "") !== `/checklist/${expectedSubID}`) {
+          return { error: "标签页已离开所选清单，请刷新列表后重试。" };
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 20000);
+        try {
+          const response = await fetch(downloadUrl, {
+            credentials: "include",
+            signal: controller.signal
+          });
+          return {
+            ok: response.ok,
+            status: response.status,
+            contentType: response.headers.get("content-type") || "",
+            text: await response.text()
+          };
+        } catch (error) {
+          return { error: error.name === "AbortError"
+            ? "下载超时，请确认清单页面已加载完成后重试。"
+            : `网络请求失败：${error.message || String(error)}` };
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      args: [subID, buildDownloadUrl(subID)]
+    });
+  } catch (_) {
+    throw new Error("无法在所选清单页执行下载，请确认页面已加载、扩展有该网站访问权限，然后重试。");
+  }
+  const result = results.find((item) => item.frameId === 0)?.result;
+  if (result?.error) throw new Error(result.error);
+  if (!result || typeof result.text !== "string" || typeof result.status !== "number") {
+    throw new Error("清单页未返回下载结果，可能已刷新或关闭，请重试。");
+  }
+  return result;
+}
+
 if (chrome.sidePanel?.setPanelBehavior) {
   chrome.sidePanel
     .setPanelBehavior({ openPanelOnActionClick: true })
@@ -177,43 +239,56 @@ function normalizeLatinTwoWords(text) {
   return `${parts[0]} ${parts[1]}`;
 }
 
+function speciesParenGroups(rawSpecies) {
+  const groups = [];
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < rawSpecies.length; i++) {
+    if (rawSpecies[i] === "(") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (rawSpecies[i] === ")" && depth > 0) {
+      depth--;
+      if (depth === 0) groups.push({ start, end: i + 1, text: rawSpecies.slice(start + 1, i).trim() });
+    }
+  }
+  return groups;
+}
+
+function latinParenGroup(rawSpecies) {
+  const last = speciesParenGroups(rawSpecies || "").at(-1);
+  // 中文别名括号不是拉丁名；外层拉丁名可包含 (Domestic type) 等内层说明。
+  return last && /^[A-Z][a-z]+\s+[a-z]/.test(last.text) ? last : null;
+}
+
 function extractLatinFromEbirdName(rawSpecies) {
-  if (!rawSpecies) return "";
-  const matches = [...rawSpecies.matchAll(/\(([^)]+)\)/g)];
-  if (matches.length === 0) return "";
-  const last = matches[matches.length - 1][1]; // 拿最后一个括号里的内容
-  return normalizeLatinTwoWords(last);
+  return normalizeLatinTwoWords(extractLatinRawFromEbirdName(rawSpecies));
 }
 
 function extractLatinRawFromEbirdName(rawSpecies) {
-  // 取最后一个括号里的原始内容（不做 normalizeLatinTwoWords）
-  if (!rawSpecies) return "";
-  const matches = [...rawSpecies.matchAll(/\(([^)]+)\)/g)];
-  if (matches.length === 0) return "";
-  return (matches[matches.length - 1][1] || "").trim();
+  return latinParenGroup(rawSpecies)?.text || "";
 }
 
 function cleanChineseName(rawSpecies) {
   if (!rawSpecies) return "";
-  // 删除所有括号及其内容，只保留前面的中文名
-  return rawSpecies.replace(/\s*\(.*?\)/g, "").trim();
+  let name = rawSpecies;
+  for (const group of speciesParenGroups(rawSpecies).reverse()) {
+    name = name.slice(0, group.start) + name.slice(group.end);
+  }
+  return name.trim();
 }
 
 function extractAliasChinese(rawSpecies) {
   if (!rawSpecies) return "";
-  const m = rawSpecies.match(/\(([^()]*[\u4e00-\u9fff][^()]*)\)/);
-  // 找到第一个括号里出现中文的内容，作为别名
-  return m ? m[1].trim() : "";
+  return speciesParenGroups(rawSpecies).find((group) => /[\u4e00-\u9fff]/.test(group.text))?.text || "";
 }
 
 function stripLastParenGroup(rawSpecies) {
   // “除去最后那个拉丁名括号”的前面所有部分：保留最后一个括号之前的字符串
   // 例：'纹胸鹛 (纹胸巨鹛) (Mixornis gularis)' -> '纹胸鹛 (纹胸巨鹛)'
   if (!rawSpecies) return "";
-  const idx = rawSpecies.lastIndexOf("(");
-  if (idx === -1) return rawSpecies.trim();
-  // 只去掉末尾那段 " (xxx)"，保留前面的别名括号
-  return rawSpecies.slice(0, idx).trim();
+  const group = latinParenGroup(rawSpecies);
+  return group ? rawSpecies.slice(0, group.start).trim() : rawSpecies.trim();
 }
 
 let zhengCache = null;
@@ -222,6 +297,7 @@ async function loadZhengTable() {
   if (zhengCache) return zhengCache;
   const url = chrome.runtime.getURL("data/zheng4.csv");
   const res = await fetch(url);
+  if (!res.ok) throw new Error(`无法加载郑四鸟名表（HTTP ${res.status}）。`);
   const text = await res.text();
   const { rows } = parseCsv(text);
 
@@ -254,6 +330,7 @@ async function loadExceptionTable() {
   const zheng = await loadZhengTable();
   const url = chrome.runtime.getURL("data/exception.csv");
   const res = await fetch(url);
+  if (!res.ok) throw new Error(`无法加载例外表（HTTP ${res.status}）。`);
   const text = await res.text();
   const { rows } = parseCsv(text);
   const map = new Map();
@@ -265,6 +342,7 @@ async function loadExceptionTable() {
     const key = normalizeLatinTwoWords(ebirdLatin);
     const zByLatin = zheng.latinTwoMap.get(normalizeLatinTwoWords(zhengLatin));
     const zhengCn = zByLatin ? zByLatin.cn : "";
+    if (!zhengCn) throw new Error(`例外表目标不在郑四鸟名表中：${zhengLatin}`);
     map.set(key, { zhengCn, zhengLatin });
   }
   exceptionCache = map;
@@ -272,6 +350,7 @@ async function loadExceptionTable() {
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!["LOOKUP_ZHENG_BY_CN", "FETCH_EBIRD_CHECKLIST"].includes(msg?.type)) return false;
   (async () => {
     if (msg?.type === "LOOKUP_ZHENG_BY_CN") {
       const cn = String(msg.cn ?? "").trim();
@@ -291,36 +370,29 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type !== "FETCH_EBIRD_CHECKLIST") return;
     const tAll0 = performance.now();
     const subID = String(msg.subID || "").toUpperCase();
-    const tabId = msg.tabId;
     if (!/^S\d+$/.test(subID)) {
       sendResponse({ ok: false, error: "subID 格式不正确（应类似 S123456789）" });
       return;
     }
 
-    const url = buildDownloadUrl(subID);
+    const tFetch0 = performance.now();
+    const res = await downloadChecklistFromTab(msg.tabId, subID);
+    const downloadMs = performance.now() - tFetch0;
 
-    let res;
-    try {
-      // 如果用户已在浏览器中登录 eBird，这里会带上 cookies（扩展对该域有 host_permissions）
-      const tFetch0 = performance.now();
-      res = await fetch(url, { credentials: "include" });
-      // 只用于测量“等待网络返回”的时间（不含读取 body）
-      var fetchMs = performance.now() - tFetch0; // eslint-disable-line no-var
-    } catch (e) {
-      sendResponse({ ok: false, error: `网络请求失败：${String(e)} 检查是否登录eBird` });
+    if (!res.ok) {
+      sendResponse({ ok: false, error: `eBird 下载失败（HTTP ${res.status}）。请确认已登录 eBird、拥有清单访问权限，稍后重试。` });
       return;
     }
+    const text = res.text;
 
-    const tText0 = performance.now();
-    const text = await res.text();
-    const downloadMs = performance.now() - tText0 + fetchMs;
-
-    // eBird 未登录/无权限时可能返回登录页 HTML；做一个轻度检测
-    if (text.includes("<html") && text.toLowerCase().includes("sign in")) {
+    // 登录页、限流页和错误页可能使用任意语言，并返回 HTTP 200。
+    if (/\b(?:text\/html|application\/xhtml\+xml)\b/i.test(res.contentType) ||
+        /^\s*(?:<!doctype\s+html|<html\b|<head\b|<body\b)/i.test(text)) {
       sendResponse({
         ok: false,
-        error:
-          "看起来拿到的是登录页而不是 CSV。请先在浏览器里登录 eBird（同一浏览器），然后重试。"
+        error: /anubis|captcha|正在确认你是不是机器人/i.test(text)
+          ? "eBird 清单页仍需完成机器人验证。请打开所选清单，在网站中完成验证，确认可手动下载 CSV 后再转换。"
+          : "eBird 返回了网页而不是 CSV，可能是登录、权限或网站错误页面。请先在同一浏览器中登录 eBird，确认该清单可手动下载，然后重试。"
       });
       return;
     }
@@ -337,13 +409,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const idxLocation = pickIndex(header, ["地點", "地点", "Location"]);
 
     if (idxSpecies === -1 || idxCount === -1) {
+      const missing = [idxSpecies === -1 ? "鸟种（鳥種 / Species）" : "", idxCount === -1 ? "数量（數量 / Count）" : ""].filter(Boolean);
       sendResponse({
         ok: false,
-        error:
-          "CSV 表头中找不到“鳥種/数(量)”。请确认是 eBird 导出的观鸟记录 CSV（繁/简体皆可）。"
+        error: `CSV 缺少表头：${missing.join("、")}。实际读取的表头：${header.length ? JSON.stringify(header.slice(0, 20).map((name) => name.slice(0, 80))) : "（空文件）"}。请确认下载的是 eBird 清单 CSV（支持简体、繁体和英文）。`
       });
       return;
     }
+
+    const invalidRow = rows.findIndex((row) => row.length !== header.length);
+    if (invalidRow !== -1) throw new Error(`CSV 第 ${invalidRow + 1} 条数据的列数与表头不一致，请重新下载。`);
 
     let sharedDate = "";
     let sharedStart = "";
@@ -364,7 +439,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const zheng = await loadZhengTable();
     const exception = await loadExceptionTable();
 
-    const records = [];
     const displayRows = [];
 
     for (const r of rows) {
@@ -382,12 +456,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       // 新流程：先按拉丁名匹配，若拉丁无结果，再按中文名匹配
       const zByLatin = latinTwo ? zheng.latinTwoMap.get(latinTwo) : null;
       const zByCn = !zByLatin && cleanCn ? zheng.map.get(cleanCn) : null;
-
-      const baseRecord = {
-        鳥種: rawSpecies,
-        數量: rawCount
-      };
-      records.push(baseRecord);
 
       // 数量展示：X -> 1 (X)
       let countDisplay = (rawCount ?? "").toString().trim();
@@ -464,7 +532,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       },
       timings: { downloadMs, processMs, totalMs }
     });
-  })();
+  })().catch((error) => {
+    sendResponse({ ok: false, error: `处理失败：${error.message || String(error)}` });
+  });
 
   // Keep the message channel open for async response
   return true;
