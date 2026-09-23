@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "eBird to BirdReportCN",
-  "version": "0.3",
+  "version": "0.4",
   "description": "抓取 eBird 清单 CSV，并转换至中国观鸟记录中心要求的上传格式。本扩展仅用于个人观鸟记录上传，不涉及任何商业用途。",
   "icons": {
     "16": "icons/icon16.png",
